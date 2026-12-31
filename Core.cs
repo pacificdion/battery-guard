@@ -1,4 +1,4 @@
-// Battery Guard - Copyright (C) 2026 Dion Fabian. All rights reserved. See LICENSE.
+// Battery Guard - Copyright (C) 2026 Dion Fabian. Free software under the GNU General Public License v3.0; see LICENSE.
 // BatteryGuardCore.exe - the protection service. Runs as a Windows service (SYSTEM), so it
 // protects the laptop for every user, on the lock screen and with nobody logged in. (Not a
 // scheduled task: Task Scheduler holds back background tasks while Battery Saver is on, and
@@ -26,8 +26,58 @@ using Microsoft.Win32.SafeHandles;
 
 namespace BatteryGuard
 {
+    // Reads a request a user left in inbox\ without trusting it: the file is opened without
+    // following links, and only read if it really is an ordinary small file with one name (not a
+    // link to, or a second name of, some other file the service could read but the user can't).
+    static class InboxFile
+    {
+        [StructLayout(LayoutKind.Sequential, Pack = 4)] // FILETIMEs are two DWORDs: 4-byte aligned
+        struct ByHandleInfo
+        {
+            public uint Attributes;
+            public long Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out ByHandleInfo info);
+
+        public static string Read(string path, int maxBytes)
+        {
+            const uint GenericRead = 0x80000000, ShareRead = 1, OpenExisting = 3, OpenReparsePoint = 0x00200000, SequentialScan = 0x08000000;
+            using (var handle = CreateFile(path, GenericRead, ShareRead, IntPtr.Zero, OpenExisting, OpenReparsePoint | SequentialScan, IntPtr.Zero))
+            {
+                if (handle.IsInvalid)
+                {
+                    // A link that can't even be opened as itself is thrown away; anything else is
+                    // probably still being written, so it's tried again next time.
+                    if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+                    throw new IOException("Can't open " + path);
+                }
+                ByHandleInfo info;
+                if (!GetFileInformationByHandle(handle, out info)) return null;
+                bool plain = (info.Attributes & (uint)(FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0;
+                if (!plain || info.Links != 1 || info.SizeHigh != 0 || info.SizeLow > maxBytes) return null;
+                using (var fs = new FileStream(handle, FileAccess.Read))
+                {
+                    var buffer = new byte[info.SizeLow];
+                    int got = 0, n;
+                    while (got < buffer.Length && (n = fs.Read(buffer, got, buffer.Length - got)) > 0) got += n;
+                    return new UTF8Encoding(false).GetString(buffer, 0, got).TrimStart('﻿');
+                }
+            }
+        }
+    }
+
     static class Native
     {
+        // A clean shutdown (apps are asked to close, nothing is forced), for PCs that can't hibernate.
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        public static extern bool InitiateSystemShutdownEx(string machine, string message, uint timeoutSeconds, bool forceAppsClosed, bool restart, uint reason);
+
         // Includes time spent in sleep/hibernate.
         [DllImport("kernel32.dll")]
         public static extern ulong GetTickCount64();
@@ -618,7 +668,11 @@ namespace BatteryGuard
         // Learning the battery: automatically on a new PC (down to the safety limit), or with
         // "Learn my battery" in Settings (until the battery itself gives out, to find its true limit).
         //   charge -> drain -> recharge -> done
-        string learnState = "", learnMode = "", learnSummary = "";
+        string learnState = "", learnMode = "", learnSummary = "", learnOutcome = "";
+        // The charge limit: reached on this charge; what the firmware offers and has been set to.
+        int chargeLimitSeq, firmwareLimit;
+        bool chargeLimitHit;
+        string chargeControl = "", firmwareKind = "", dellOriginalMode = "";
         int learnSeq, cutoffMv, pendingCutoffMv;
         double learnRunMin = -1, learnPointAccum, chargerIdleMin;
         long learnSinceTicks; // when this learning began (0: before 2.1.2, unknown)
@@ -726,7 +780,7 @@ namespace BatteryGuard
             bool firstRun = gauge.Fresh;
             if (firstRun) gauge.SeedCapacity(design); // first run on this PC
             if (pendingCutoffMv > 0) FinishTrueLimit(pendingCutoffMv); // the learning run ended as it should: the battery gave out
-            else if (learnState != "") LearnFromPastRun();
+            else if (Draining) LearnFromPastRun();
             floorMv = Math.Max(cfg.FloorPerCellMv, learnedFloorMv);
             Event(string.Format("Core started{0} (version {9}). Battery {1} mV, {2} mW via {3}, {4} cells, design {5} mWh, {6}, Windows gauge {7}%, hibernate floor {8} mV/cell.",
                 cfg.DryRun == 1 ? " [TEST MODE]" : "", r.VoltageMv, r.RateMw == int.MinValue ? "?" : r.RateMw.ToString(CultureInfo.InvariantCulture),
@@ -737,8 +791,21 @@ namespace BatteryGuard
                 Event(canSleepDeep
                     ? "Hibernation is turned off on this PC, so at the safety limit it will shut down instead. To turn it on again, run as administrator: powercfg /hibernate on"
                     : "This PC can't hibernate, so at the safety limit it will shut down instead.");
-            // A new PC learns its battery's real range first: full, then until it gives out.
-            if (firstRun && learnState == "") StartLearning();
+            // A new PC learns its battery's real range first: until it gives out, then a full charge.
+            // Only a PC that has never learned it: if the gauge file was lost (a power cut while it
+            // was being saved, say), the learned limit is still there and learning isn't repeated.
+            bool learnedBefore = cfg.FloorLearned == 1 || cutoffMv > 0 || learnSeq > 0;
+            if (firstRun && learnState == "" && !learnedBefore) StartLearning();
+            else if (firstRun && learnedBefore)
+                Event("The battery curve file was empty or missing, so the curve starts again from an estimate. The learned limit is kept, and learning isn't repeated.");
+            // Does this laptop's firmware offer a charge limit? (Read-only; set only if asked for.)
+            if (cfg.DryRun != 1 && !TestHooks.Active)
+            {
+                chargeControl = ChargeControl.Detect();
+                if (chargeControl != "") Event("This laptop's firmware offers a charge limit (" + chargeControl + "): Battery Guard can set it if you turn that on in Settings (experimental).");
+                if (firmwareLimit > 0) firmwareLimit = -1; // some firmware forgets it at restart: set it again
+                SyncFirmwareLimit();
+            }
             WatchInbox();
 
             Archive.Recover();
@@ -758,7 +825,7 @@ namespace BatteryGuard
                 attachPct = stopPct = -1;
                 attachInMwh = 0;
                 captured = false;
-                if (learnState != "" && learnRunMin >= 0)
+                if (Draining && learnRunMin >= 0)
                 {
                     // It was switched off or restarted in the middle of a learning run (not by the battery).
                     Event(string.Format(CultureInfo.InvariantCulture, "Learning run stopped after {0:0} min: the laptop was off. It starts again the next time it's unplugged.", learnRunMin));
@@ -856,7 +923,7 @@ namespace BatteryGuard
             // Back from sleep or hibernation on the charger, and the battery was nearly empty when it
             // went: during learning, that's the laptop (its firmware, or Windows) switching off at the
             // bottom of the battery - the end of the run.
-            if (slept && onAC && lastOnAC == false && learnState != "" && learnRunMin >= 0 && lastBatteryCellMv > 0 && lastBatteryCellMv <= NearEmptyMv - 100)
+            if (slept && onAC && lastOnAC == false && Draining && learnRunMin >= 0 && lastBatteryCellMv > 0 && lastBatteryCellMv <= NearEmptyMv - 100)
             {
                 Event(string.Format(CultureInfo.InvariantCulture, "The laptop went to sleep or hibernated at {0:0.000} V per cell, after {1:0} min on battery, and came back on the charger: the battery had reached its limit.",
                     lastBatteryCellMv / 1000.0, learnRunMin));
@@ -918,6 +985,7 @@ namespace BatteryGuard
             gauge.ChargerFinished = onAC && (gauge.ChargeState == "Full" || chargerIdleMin >= 3);
             TrackCharging(onAC, acChanged, slept, awakeSec);
             TrackLearning(onAC, awakeSec);
+            CheckChargeLimit(onAC);
             TrackSessions(onAC, awakeSec);
 
             string prot = cfg.Enabled != 1 ? "Off" : failedReads >= 3 || cells <= 0 ? "Fallback" : "Active";
@@ -944,7 +1012,7 @@ namespace BatteryGuard
             // Every reading is kept. Most wait in memory for up to a minute and are written
             // together (one disk write instead of six); anything that happened, a low battery
             // and the countdown go to disk at once.
-            bool trueLimitRun = !onAC && learnState != "";
+            bool trueLimitRun = !onAC && Draining;
             bool urgent = forceHistory || phase != "Normal" || trueLimitRun || (!onAC && (gauge.Percent < 15 || perCell <= floorMv + 100));
             if (forceHistory || historyAccum >= (idleOnAC ? 60 : 0)) { WriteHistory(urgent); historyAccum = 0; forceHistory = false; }
 
@@ -1065,7 +1133,7 @@ namespace BatteryGuard
         void UpdatePhase()
         {
             int rawPerCell = rawMv / cells;
-            if (learnState != "")
+            if (Draining)
             {
                 TrueLimitRun(rawPerCell);
                 return;
@@ -1193,33 +1261,17 @@ namespace BatteryGuard
                 catch (Exception ex) { Event("SetSuspendState error: " + ex.Message); }
                 if (!ok)
                 {
-                    Event("SetSuspendState failed (" + error + "), using shutdown /h.");
-                    int code = RunTool("shutdown.exe", "/h");
-                    if (code != 0)
-                    {
-                        // No hibernation on this PC: a proper shutdown beats the battery cutting out.
-                        Event("Hibernation isn't available (shutdown /h returned " + code + "), so shutting down instead.");
-                        RunTool("shutdown.exe", "/s /t 0");
-                    }
+                    // No hibernation on this PC: a proper shutdown beats the battery cutting out.
+                    // Apps are asked to close (unsaved work gets its usual prompt), not forced.
+                    Event("Couldn't hibernate (error " + error + "), so shutting down instead.");
+                    const uint reason = 0x00060000 /* power */ | 0x0000000c /* environment */ | 0x80000000 /* planned */;
+                    if (!Native.InitiateSystemShutdownEx(null, "Battery Guard: the battery is nearly empty and this PC can't hibernate.", 0, false, false, reason))
+                        Event("Shutting down failed too (error " + Marshal.GetLastWin32Error() + ").");
                     Thread.Sleep(20000);
                 }
             }
             phase = "Normal";
             ResetWindow();
-        }
-
-        int RunTool(string exe, string args)
-        {
-            try
-            {
-                using (Process p = Process.Start(new ProcessStartInfo(exe, args) { CreateNoWindow = true, UseShellExecute = false }))
-                    return p.WaitForExit(15000) ? p.ExitCode : -1;
-            }
-            catch (Exception ex)
-            {
-                Event(exe + " " + args + " error: " + ex.Message);
-                return -1;
-            }
         }
 
         // Requests from the tray apps: inbox\cmd-*.txt, first line the command, then any details.
@@ -1239,11 +1291,7 @@ namespace BatteryGuard
             {
                 if (handled++ >= 20) break;
                 string text = null;
-                try
-                {
-                    var fi = new FileInfo(f);
-                    if ((fi.Attributes & FileAttributes.ReparsePoint) == 0 && fi.Length <= 16384) text = File.ReadAllText(f);
-                }
+                try { text = InboxFile.Read(f, 16384); }
                 catch { continue; } // still being written: next time
                 TryDelete(f);
                 if (text == null) continue;
@@ -1261,7 +1309,8 @@ namespace BatteryGuard
                 {
                     try
                     {
-                        Settings.From(Ini.Parse(body.Split('\n'))).Save(); // re-written in full, values checked
+                        // Re-written in full, values checked; test mode and the cell count stay as they were.
+                        Settings.From(Ini.Parse(body.Split('\n'))).FromUser(cfg).Save();
                         ReloadSettings();
                     }
                     catch (Exception ex) { Event("Couldn't save settings from the tray app: " + ex.Message); }
@@ -1494,6 +1543,7 @@ namespace BatteryGuard
             gauge.StartLearning();
             learnState = "learning";
             learnMode = "cutoff";
+            learnOutcome = "";
             learnRunMin = -1;
             learnSinceTicks = Clock.UtcNow.Ticks;
             learnWarned = false;
@@ -1526,6 +1576,7 @@ namespace BatteryGuard
         {
             if (learnState == "") return;
             learnState = learnMode = "";
+            learnOutcome = "stopped";
             gauge.LearningRun = false;
             learnRunMin = -1;
             learnSeq++;
@@ -1538,7 +1589,15 @@ namespace BatteryGuard
         // cut, all of it is still there at the next start-up.
         void TrackLearning(bool onAC, double awakeSec)
         {
-            if (learnState == "") return;
+            if (learnState == "recharge")
+            {
+                // Step 2: the run-down is learned; learning ends with the first full charge. A charger
+                // that stops early because a faulty gauge claims "full" doesn't count: the voltage
+                // has to be at the top too.
+                if (onAC && gauge.ChargeState == "Full" && perCell >= Math.Min(4100, gauge.FullCellMv - 80)) CompleteLearning();
+                return;
+            }
+            if (!Draining) return;
             if (onAC)
             {
                 if (learnRunMin >= 0) Event(string.Format(CultureInfo.InvariantCulture, "Learning run paused after {0:0} min: plugged in. It starts again the next time it's unplugged.", learnRunMin));
@@ -1628,11 +1687,80 @@ namespace BatteryGuard
                 learnSummary = string.Format(CultureInfo.InvariantCulture,
                     "It gives out at {0:0.00} V per cell, so it now hibernates at {1:0.00} V. How long a full charge lasts is learned over the next runs.",
                     cutMv / 1000.0, floorMv / 1000.0);
-            learnState = learnMode = "";
+            // Step 2: protection is back with the new limit; learning ends with the next full charge.
+            learnState = "recharge";
+            learnMode = "";
             learnSeq++;
-            Event("Learning complete. " + learnSummary);
+            Event("Learning step 1 of 2 done: " + learnSummary + " Step 2: charge it to full, and learning is complete.");
             SaveState();
             SaveGauge();
+        }
+
+        // Step 1 is the forced run-down (no hibernation); step 2 waits for a full charge.
+        bool Draining { get { return learnState == "learning"; } }
+
+        void CompleteLearning()
+        {
+            learnState = learnMode = "";
+            learnOutcome = "complete";
+            learnSeq++;
+            Event("Learning complete: the battery ran all the way down and then charged to full (" +
+                (perCell > 0 ? (perCell / 1000.0).ToString("0.000", CultureInfo.InvariantCulture) + " V per cell" : "full") + "). " + learnSummary);
+            SaveState();
+            SaveGauge();
+        }
+
+        // The charge limit: once per charge, when the real level reaches it, the tray apps say to
+        // unplug - unless the laptop's firmware stops there by itself. Learning's full charge
+        // (step 2) is left alone.
+        void CheckChargeLimit(bool onAC)
+        {
+            if (!onAC) { chargeLimitHit = false; return; }
+            int limit = cfg.ChargeLimitPct;
+            if (limit <= 0 || chargeLimitHit || learnState == "recharge") return;
+            if (gauge.ChargeState != "Charging" || gauge.Percent < limit) return;
+            chargeLimitHit = true;
+            if (firmwareLimit == limit) return;
+            chargeLimitSeq++;
+            Event(string.Format(CultureInfo.InvariantCulture, "Charged to {0:0}%, the charge limit ({1}%): time to unplug, to spare the battery.", gauge.Percent, limit));
+            SaveState();
+        }
+
+        // Sets the firmware's own charge limit when it's asked for in Settings and the laptop
+        // offers one; puts the firmware back as it was when it's turned off.
+        void SyncFirmwareLimit()
+        {
+            if (cfg.DryRun == 1) return;
+            int want = cfg.ChargeLimitFirmware == 1 && cfg.ChargeLimitPct > 0 && chargeControl != "" ? cfg.ChargeLimitPct : 0;
+            if (want == firmwareLimit) return;
+            if (want > 0)
+            {
+                if (chargeControl == "Dell" && dellOriginalMode == "")
+                {
+                    string mode = ChargeControl.DellCurrentMode();
+                    dellOriginalMode = mode == "Custom" ? "" : mode;
+                }
+                string problem = ChargeControl.Apply(chargeControl, want);
+                if (problem == null)
+                {
+                    firmwareLimit = want;
+                    firmwareKind = chargeControl;
+                    Event(string.Format(CultureInfo.InvariantCulture, "The laptop's firmware now stops charging at {0}% ({1}, experimental).", want, chargeControl));
+                }
+                else
+                {
+                    firmwareLimit = 0;
+                    Event("Couldn't set the firmware's charge limit: " + problem + " Battery Guard says when to unplug instead.");
+                }
+            }
+            else if (firmwareLimit != 0 && firmwareKind != "")
+            {
+                string problem = ChargeControl.Restore(firmwareKind, dellOriginalMode);
+                Event(problem == null ? "The laptop's firmware charges to full again (" + firmwareKind + ")." : "Couldn't reset the firmware's charge limit: " + problem);
+                if (problem == null) { firmwareLimit = 0; firmwareKind = ""; dellOriginalMode = ""; }
+            }
+            else firmwareLimit = 0;
+            SaveState();
         }
 
         List<double[]> ReadLearnRun()
@@ -1670,9 +1798,9 @@ namespace BatteryGuard
             {
                 FlushHistory();
                 if (!File.Exists(Paths.History)) return rows;
-                string text;
-                using (var r = new StreamReader(new FileStream(Paths.History, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))) text = r.ReadToEnd();
-                foreach (string line in text.Split('\n'))
+                // A line at a time: the whole log as one string (megabytes) would stay in memory.
+                using (var r = new StreamReader(new FileStream(Paths.History, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+                for (string line = r.ReadLine(); line != null; line = r.ReadLine())
                 {
                     string[] c = line.Trim().Split(',');
                     DateTime t;
@@ -1779,7 +1907,7 @@ namespace BatteryGuard
                     how, cellMv / 1000.0, r.Time.ToLocalTime(), points.Count > 0 ? points[points.Count - 1][1] : 0));
                 learnRunMin = -1;
                 FinishTrueLimit(cellMv, points, i);
-                if (learnState == "")
+                if (!Draining)
                 {
                     // Say which run it was: it may have been a while ago.
                     learnSummary = string.Format(CultureInfo.InvariantCulture, "Learned from the run on {0:d MMM} that ended at {0:HH:mm}, when {1}. ", r.Time.ToLocalTime(), how) + learnSummary;
@@ -1921,8 +2049,10 @@ namespace BatteryGuard
                 if (s.Cells > 0 && s.Cells != cfg.Cells) cells = s.Cells;
                 if (s.SimulateBattery != cfg.SimulateBattery) simStartMin = -1;
                 cfg = s;
-                Event(string.Format(CultureInfo.InvariantCulture, "Settings changed: protection {0}, floor {1} mV/cell, warn {2} min, countdown {3} s, postpone {4}, hide Windows warnings {5}.",
-                    cfg.Enabled == 1 ? "on" : "off", cfg.FloorPerCellMv, cfg.WarnMinutes, cfg.CountdownSeconds, cfg.AllowPostpone, cfg.HideWindowsWarnings));
+                Event(string.Format(CultureInfo.InvariantCulture, "Settings changed: protection {0}, floor {1} mV/cell, warn {2} min, countdown {3} s, postpone {4}, hide Windows warnings {5}, charge limit {6}{7}.",
+                    cfg.Enabled == 1 ? "on" : "off", cfg.FloorPerCellMv, cfg.WarnMinutes, cfg.CountdownSeconds, cfg.AllowPostpone, cfg.HideWindowsWarnings,
+                    cfg.ChargeLimitPct > 0 ? cfg.ChargeLimitPct + "%" : "off", cfg.ChargeLimitFirmware == 1 ? " (firmware)" : ""));
+                if (!TestHooks.Active) SyncFirmwareLimit();
             }
             catch (Exception ex) { Event("Settings error: " + ex.Message); }
         }
@@ -1945,7 +2075,7 @@ namespace BatteryGuard
             {
                 if (lastPerCellMv >= 3750)
                     Event(string.Format("Sudden power loss at {0} mV/cell - too high to be an empty battery, not learning from it.", lastPerCellMv));
-                else if (learnState != "" && learnRunMin >= 0)
+                else if (Draining && learnRunMin >= 0)
                 {
                     // Exactly what learning was waiting for.
                     pendingCutoffMv = lastPerCellMv;
@@ -1964,7 +2094,7 @@ namespace BatteryGuard
                     }
                 }
             }
-            else if (learnState != "" && learnRunMin >= 0 && lastPerCellMv <= NearEmptyMv && BootedAfter(last))
+            else if (Draining && learnRunMin >= 0 && lastPerCellMv <= NearEmptyMv && BootedAfter(last))
             {
                 // Not a power cut, but the laptop went off in the middle of a learning run with the
                 // battery nearly empty: on many laptops the firmware (or Windows) switches it off
@@ -2169,8 +2299,13 @@ namespace BatteryGuard
                 LearnMode = learnMode,
                 LearnSeq = learnSeq,
                 LearnSummary = learnSummary,
+                LearnOutcome = learnOutcome,
                 LearnRunMin = learnRunMin,
                 LearnNext = learnNext,
+                ChargeLimitPct = cfg.ChargeLimitPct,
+                ChargeLimitSeq = chargeLimitSeq,
+                ChargeControl = chargeControl,
+                ChargeLimitByFirmware = firmwareLimit > 0,
                 CutoffMv = cutoffMv,
                 FullCellMv = (int)gauge.FullCellMv,
                 Calibrated = gauge.Calibrated,
@@ -2291,13 +2426,18 @@ namespace BatteryGuard
             cycleSeq = Ini.I(kv, "CycleSeq", 0);
             learnState = Ini.S(kv, "Learn", "");
             if (learnState == "charge" || learnState == "drain") learnState = "learning"; // 2.1 alpha 1 steps
-            else if (learnState == "recharge") learnState = "";            // its limit was already learned
-            learnMode = learnState != "" ? "cutoff" : "";
+            // "recharge": step 2, the limit is learned and a full charge ends learning
+            learnMode = learnState == "learning" ? "cutoff" : "";
             learnSeq = Ini.I(kv, "LearnSeq", 0);
             learnSummary = Ini.S(kv, "LearnSummary", "");
+            learnOutcome = Ini.S(kv, "LearnOutcome", "");
             learnRunMin = Ini.D(kv, "LearnRunMin", -1);
             learnSinceTicks = Ini.L(kv, "LearnSince", 0);
             learnNext = Ini.I(kv, "LearnNext", 0) == 1;
+            chargeLimitSeq = Ini.I(kv, "ChargeLimitSeq", 0);
+            firmwareLimit = Ini.I(kv, "FirmwareLimit", 0);
+            firmwareKind = Ini.S(kv, "FirmwareKind", "");
+            dellOriginalMode = Ini.S(kv, "DellOriginalMode", "");
             learnWarned = Ini.I(kv, "LearnWarned", 0) == 1;
             cutoffMv = Ini.I(kv, "CutoffMv", 0);
             lastBatteryCounter = Ini.I(kv, "LastBatteryCounter", -1);
@@ -2355,9 +2495,14 @@ namespace BatteryGuard
             add("LearnMode", learnMode);
             add("LearnSeq", learnSeq);
             add("LearnSummary", Ini.OneLine(learnSummary));
+            add("LearnOutcome", learnOutcome);
             add("LearnRunMin", Ini.F(learnRunMin));
             add("LearnSince", learnSinceTicks);
             add("LearnNext", learnNext ? 1 : 0);
+            add("ChargeLimitSeq", chargeLimitSeq);
+            add("FirmwareLimit", firmwareLimit);
+            add("FirmwareKind", firmwareKind);
+            add("DellOriginalMode", dellOriginalMode);
             add("LearnWarned", learnWarned ? 1 : 0);
             add("CutoffMv", cutoffMv);
             add("CycleSeq", cycleSeq);
@@ -2398,17 +2543,29 @@ namespace BatteryGuard
 
         void Work()
         {
-            using (var mutex = new Mutex(false, "Global\\BatteryGuardCore"))
+            // An older copy may still be finishing: wait for it, but only so long. Any program can
+            // create or hold a lock by this name, so it must never be able to keep the protection
+            // from starting (Windows already runs only one copy of a service).
+            Mutex mutex = null;
+            bool owned = false;
+            try
             {
-                try { mutex.WaitOne(); } // an older copy may still be finishing
-                catch (AbandonedMutexException) { }
-                try
-                {
-                    core = new Core();
-                    core.Run();
-                }
-                catch (Exception ex) { Log.Write("Core crashed: " + ex); }
-                finally { mutex.ReleaseMutex(); }
+                mutex = new Mutex(false, "Global\\BatteryGuardCore");
+                owned = mutex.WaitOne(TimeSpan.FromSeconds(30));
+            }
+            catch (AbandonedMutexException) { owned = true; }
+            catch (Exception ex) { Log.Write("The start-up lock couldn't be used (" + ex.Message + "); starting anyway."); }
+            if (!owned && mutex != null) Log.Write("Something else holds Battery Guard's start-up lock; starting anyway.");
+            try
+            {
+                core = new Core();
+                core.Run();
+            }
+            catch (Exception ex) { Log.Write("Core crashed: " + ex); }
+            finally
+            {
+                if (owned) try { mutex.ReleaseMutex(); } catch { }
+                if (mutex != null) mutex.Dispose();
             }
             if (!stopping) Environment.Exit(1); // ended by itself: Windows starts it again
         }

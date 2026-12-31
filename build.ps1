@@ -1,4 +1,4 @@
-# Battery Guard - Copyright (C) 2026 Dion Fabian. All rights reserved. See LICENSE.
+# Battery Guard - Copyright (C) 2026 Dion Fabian. Free software under the GNU General Public License v3.0; see LICENSE.
 # Builds Battery Guard with the C# compiler that comes with Windows (.NET Framework 4.x).
 # Output: dist\BatteryGuard-Setup-<version>.exe - one file that installs, updates and removes it.
 # Nothing is installed by this script; run the setup file for that.
@@ -28,17 +28,18 @@ try {
     $forms = @('/reference:System.Windows.Forms.dll', '/reference:System.Drawing.dll', '/reference:System.ServiceProcess.dll')
 
     Compile (@('/target:winexe', "/out:$obj\BatteryGuardCore.exe", "/win32icon:$obj\app-small.ico", '/reference:System.Management.dll', '/reference:System.ServiceProcess.dll') +
-        $shared + @('Gauge.cs', 'Core.cs'))
+        $shared + @('Gauge.cs', 'Core.cs', 'ChargeControl.cs'))
     $voice = Join-Path $src 'sounds\charging-stopped.wav'   # the spoken alert (Kokoro voice, Apache-2.0)
     Compile (@('/target:winexe', "/out:$obj\BatteryGuard.exe", "/win32icon:$obj\app.ico", "/resource:$obj\app-small.ico,app.ico", "/resource:$voice,charging-stopped.wav") +
-        $forms + $shared + @('UI.cs', 'Agent.cs', 'Flyout.cs'))
+        $forms + $shared + @('UI.cs', 'Agent.cs', 'Flyout.cs', 'LogExport.cs', '/reference:System.Core.dll'))
 
     $setup = Join-Path $dist "BatteryGuard-Setup-$version.exe"
     $license = Join-Path $src 'LICENSE'   # installed next to the programs as LICENSE.txt
-    $payload = @("/resource:$obj\BatteryGuardCore.exe,payload.core", "/resource:$obj\BatteryGuard.exe,payload.agent", "/resource:$obj\app-small.ico,app.ico", "/resource:$license,license.txt")
-    Compile (@('/target:winexe', "/out:$setup", "/win32icon:$obj\app.ico", '/win32manifest:setup.manifest') + $payload + $forms + $shared + @('UI.cs', 'Setup.cs'))
+    # The two programs travel inside the installer under their own names.
+    $programs = @("/resource:$obj\BatteryGuardCore.exe,BatteryGuardCore.exe", "/resource:$obj\BatteryGuard.exe,BatteryGuard.exe", "/resource:$obj\app-small.ico,app.ico", "/resource:$license,license.txt")
+    Compile (@('/target:winexe', "/out:$setup", "/win32icon:$obj\app.ico", '/win32manifest:setup.manifest') + $programs + $forms + $shared + @('UI.cs', 'Setup.cs', 'SetupSystem.cs', 'ChargeControl.cs', '/reference:System.Management.dll'))
     # Same installer without the admin request, only for looking at its pages while developing.
-    Compile (@('/target:winexe', "/out:$obj\Setup-preview.exe", "/win32icon:$obj\app.ico") + $payload + $forms + $shared + @('UI.cs', 'Setup.cs'))
+    Compile (@('/target:winexe', "/out:$obj\Setup-preview.exe", "/win32icon:$obj\app.ico") + $programs + $forms + $shared + @('UI.cs', 'Setup.cs', 'SetupSystem.cs', 'ChargeControl.cs', '/reference:System.Management.dll'))
 
     # Nothing in the shipped files may point back to where they were built.
     $banned = @('\Users\')

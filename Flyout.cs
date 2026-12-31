@@ -1,4 +1,4 @@
-// Battery Guard - Copyright (C) 2026 Dion Fabian. All rights reserved. See LICENSE.
+// Battery Guard - Copyright (C) 2026 Dion Fabian. Free software under the GNU General Public License v3.0; see LICENSE.
 // The flyout that opens from the tray icon: the real battery level and Windows' power mode
 // (Battery saver, Better battery, Better performance, Best performance), like Windows 10's own
 // battery flyout. Drawn by hand into one layered window: no child controls, created once and
@@ -644,8 +644,8 @@ namespace BatteryGuard
             Theme.Draw(g, Describe(s, ok), Theme.Px(12.5f, false), sub, card.X + 87, card.Y + 62);
 
             // What Battery Guard is doing, as a small pill.
-            string label = !ok ? "Not running" : s.Learn.Length > 0 ? "Learning" : s.LearnNext ? "Learning next run" : s.Protection == "Active" ? "Protected" : s.Protection == "Fallback" ? "Windows rules" : "Off";
-            Color pill = !ok ? Theme.Red : s.Learn.Length > 0 ? Theme.Orange : s.LearnNext ? Theme.Blue : s.Protection == "Active" ? SaverGreen : Theme.Gray;
+            string label = !ok ? "Not running" : s.Learn == "learning" ? "Learning" : s.Learn == "recharge" ? "Charge to full" : s.LearnNext ? "Learning next run" : s.Protection == "Active" ? "Protected" : s.Protection == "Fallback" ? "Windows rules" : "Off";
+            Color pill = !ok ? Theme.Red : s.Learn == "learning" ? Theme.Orange : s.Learn == "recharge" || s.LearnNext ? Theme.Blue : s.Protection == "Active" ? SaverGreen : Theme.Gray;
             Font pf = Theme.Px(11, true);
             SizeF ts = Theme.Measure(g, label, pf);
             var chip = new RectangleF(card.Right - 20 - ts.Width - 26, card.Y + 22, ts.Width + 26, 24);

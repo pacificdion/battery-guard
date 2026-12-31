@@ -1,4 +1,4 @@
-// Battery Guard - Copyright (C) 2026 Dion Fabian. All rights reserved. See LICENSE.
+// Battery Guard - Copyright (C) 2026 Dion Fabian. Free software under the GNU General Public License v3.0; see LICENSE.
 // Shared by BatteryGuardCore.exe (the protection service, runs as SYSTEM) and
 // BatteryGuard.exe (the tray app in each user's session). They talk through small files in
 // C:\ProgramData\BatteryGuard. Only the service (and admins) can write there; the tray apps read
@@ -59,8 +59,22 @@ namespace BatteryGuard
 
     static class Ini
     {
-        // Returns null if the file exists but could not be read (e.g. mid-replace).
+        // Returns null if the file exists but could not be read (e.g. mid-replace). A file that a
+        // power cut left empty or full of zeros falls back to the copy kept by the last write.
         public static Dictionary<string, string> Read(string path)
+        {
+            Dictionary<string, string> kv = ReadOne(path);
+            if (kv != null && kv.Count > 0) return kv;
+            string backup = path + ".bak";
+            if (File.Exists(backup))
+            {
+                Dictionary<string, string> old = ReadOne(backup);
+                if (old != null && old.Count > 0) return old;
+            }
+            return kv;
+        }
+
+        static Dictionary<string, string> ReadOne(string path)
         {
             var kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string[] lines = null;
@@ -91,16 +105,28 @@ namespace BatteryGuard
             return kv;
         }
 
-        // Writes via a temp file + replace, so readers never see a half-written file.
-        public static void Write(string path, string text)
+        // Writes via a temp file + replace, so readers never see a half-written file. What's learned
+        // (durable) is forced to disk before the swap, and the previous copy is kept as .bak: a
+        // power cut can't leave the file empty and lose it. status.ini changes every few seconds
+        // and is rebuilt at once after a restart, so it skips both.
+        public static void Write(string path, string text) { Write(path, text, true); }
+
+        public static void Write(string path, string text, bool durable)
         {
             string tmp = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
-            File.WriteAllText(tmp, text, Encoding.UTF8);
+            byte[] bytes = new UTF8Encoding(true).GetPreamble();
+            byte[] body = Encoding.UTF8.GetBytes(text);
+            using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, durable ? FileOptions.WriteThrough : FileOptions.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Write(body, 0, body.Length);
+                if (durable) fs.Flush(true);
+            }
             for (int attempt = 0; attempt < 5; attempt++)
             {
                 try
                 {
-                    if (File.Exists(path)) File.Replace(tmp, path, null);
+                    if (File.Exists(path)) File.Replace(tmp, path, durable ? path + ".bak" : null, true);
                     else File.Move(tmp, path);
                     return;
                 }
@@ -157,6 +183,11 @@ namespace BatteryGuard
         public int HideWindowsWarnings = 1;
         public int Cells = 0;
         public int FloorLearned = 0;        // 1 = FloorPerCellMv was set by learning the battery's true limit
+        // Stop charging here (real percent) to spare the battery; 0 = off (charge to full). Battery
+        // Guard says when to unplug, and on laptops whose firmware supports it (ChargeLimitFirmware,
+        // experimental) the laptop itself stops charging there.
+        public int ChargeLimitPct = 80;
+        public int ChargeLimitFirmware = 0;
         // Test mode: never touches power settings or hibernates; can fake a draining battery.
         public int DryRun = 0;
         public int SimulateBattery = 0;
@@ -181,6 +212,8 @@ namespace BatteryGuard
             s.HideWindowsWarnings = Ini.I(kv, "HideWindowsWarnings", s.HideWindowsWarnings);
             s.Cells = Ini.I(kv, "Cells", s.Cells);
             s.FloorLearned = Ini.I(kv, "FloorLearned", 0) == 1 ? 1 : 0;
+            s.ChargeLimitPct = Ini.I(kv, "ChargeLimitPct", s.ChargeLimitPct);
+            s.ChargeLimitFirmware = Ini.I(kv, "ChargeLimitFirmware", 0) == 1 ? 1 : 0;
             s.DryRun = Ini.I(kv, "DryRun", s.DryRun);
             s.SimulateBattery = Ini.I(kv, "SimulateBattery", s.SimulateBattery);
             s.SimStartMv = Ini.I(kv, "SimStartMv", s.SimStartMv);
@@ -197,6 +230,24 @@ namespace BatteryGuard
             CountdownSeconds = Math.Max(15, Math.Min(300, CountdownSeconds));
             if (Cells < 0 || Cells > 8) Cells = 0;
             if (DryRun != 1) SimulateBattery = 0;
+            if (ChargeLimitPct >= 100 || ChargeLimitPct < 0) ChargeLimitPct = 0;
+            else if (ChargeLimitPct > 0) ChargeLimitPct = Math.Max(50, ChargeLimitPct);
+        }
+
+        // From a tray app (any user may send one): the everyday settings are taken; test mode, the
+        // simulated battery and the cell count are kept as they are, so a request can't quietly
+        // switch protection into test mode or break its voltage readings.
+        public Settings FromUser(Settings current)
+        {
+            DryRun = current.DryRun;
+            SimulateBattery = current.SimulateBattery;
+            SimStartMv = current.SimStartMv;
+            SimDropMvPerMin = current.SimDropMvPerMin;
+            SimRateMw = current.SimRateMw;
+            Cells = current.Cells;
+            FloorLearned = current.FloorLearned == 1 && FloorPerCellMv == current.FloorPerCellMv ? 1 : 0;
+            Clamp();
+            return this;
         }
 
         public void Save()
@@ -217,6 +268,10 @@ namespace BatteryGuard
             sb.AppendFormat(CultureInfo.InvariantCulture, "CountdownSeconds={0}\r\n", CountdownSeconds);
             sb.AppendFormat(CultureInfo.InvariantCulture, "AllowPostpone={0}\r\n", AllowPostpone);
             sb.AppendFormat(CultureInfo.InvariantCulture, "HideWindowsWarnings={0}\r\n", HideWindowsWarnings);
+            sb.Append("# Stop charging at this real percentage to spare the battery (0 = charge to full).\r\n");
+            sb.AppendFormat(CultureInfo.InvariantCulture, "ChargeLimitPct={0}\r\n", ChargeLimitPct);
+            sb.Append("# 1 = also have the laptop's firmware stop charging there, where supported (experimental).\r\n");
+            sb.AppendFormat(CultureInfo.InvariantCulture, "ChargeLimitFirmware={0}\r\n", ChargeLimitFirmware);
             sb.Append("# Cells in series; 0 = detect automatically.\r\n");
             sb.AppendFormat(CultureInfo.InvariantCulture, "Cells={0}\r\n", Cells);
             if (DryRun == 1)
@@ -260,8 +315,12 @@ namespace BatteryGuard
         public string LearnMode = "";       // safe (to the safety limit) | cutoff (until the battery gives out)
         public int LearnSeq, CutoffMv, FullCellMv;
         public string LearnSummary = "";
+        public string LearnOutcome = "";    // how the last learning ended: "" | complete | stopped
         public double LearnRunMin = -1;
         public bool LearnNext;              // "Learn my battery" pressed on battery: learning starts with the next run, after a charge
+        public int ChargeLimitPct, ChargeLimitSeq;  // the charge limit (0 = off), and a count that changes each time it is reached
+        public string ChargeControl = "";   // the firmware charge limit this laptop offers: "" | Dell | ASUS
+        public bool ChargeLimitByFirmware;  // the firmware itself stops charging at the limit
         public bool Calibrated;
 
         public static Status Load()
@@ -313,8 +372,13 @@ namespace BatteryGuard
             s.LearnMode = Ini.S(kv, "LearnMode", "");
             s.LearnSeq = Ini.I(kv, "LearnSeq", 0);
             s.LearnSummary = Ini.S(kv, "LearnSummary", "");
+            s.LearnOutcome = Ini.S(kv, "LearnOutcome", "");
             s.LearnRunMin = Ini.D(kv, "LearnRunMin", -1);
             s.LearnNext = Ini.I(kv, "LearnNext", 0) == 1;
+            s.ChargeLimitPct = Ini.I(kv, "ChargeLimitPct", 0);
+            s.ChargeLimitSeq = Ini.I(kv, "ChargeLimitSeq", 0);
+            s.ChargeControl = Ini.S(kv, "ChargeControl", "");
+            s.ChargeLimitByFirmware = Ini.I(kv, "ChargeLimitByFirmware", 0) == 1;
             s.CutoffMv = Ini.I(kv, "CutoffMv", 0);
             s.FullCellMv = Ini.I(kv, "FullCellMv", 0);
             s.Calibrated = Ini.I(kv, "Calibrated", 1) == 1;
@@ -377,8 +441,13 @@ namespace BatteryGuard
             add("LearnMode", LearnMode);
             add("LearnSeq", LearnSeq);
             add("LearnSummary", Ini.OneLine(LearnSummary));
+            add("LearnOutcome", LearnOutcome);
             add("LearnRunMin", LearnRunMin < 0 ? "-1" : ((int)LearnRunMin).ToString(CultureInfo.InvariantCulture));
             add("LearnNext", LearnNext ? 1 : 0);
+            add("ChargeLimitPct", ChargeLimitPct);
+            add("ChargeLimitSeq", ChargeLimitSeq);
+            add("ChargeControl", ChargeControl);
+            add("ChargeLimitByFirmware", ChargeLimitByFirmware ? 1 : 0);
             add("CutoffMv", CutoffMv);
             add("FullCellMv", FullCellMv);
             add("Calibrated", Calibrated ? 1 : 0);
@@ -387,7 +456,7 @@ namespace BatteryGuard
 
         public void Save(string body)
         {
-            Ini.Write(Paths.Status, "UpdatedUtc=" + UpdatedUtc.Ticks.ToString(CultureInfo.InvariantCulture) + "\r\n" + body);
+            Ini.Write(Paths.Status, "UpdatedUtc=" + UpdatedUtc.Ticks.ToString(CultureInfo.InvariantCulture) + "\r\n" + body, false);
         }
     }
     // inbox\ is the one place users can write: they may add files there (and change or delete
@@ -438,12 +507,23 @@ namespace BatteryGuard
         [DllImport("kernel32.dll")]
         static extern IntPtr GetCurrentProcess();
 
+        // Its own method, so that on .NET 4.0 (no such setting) only this call fails, not Trim.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void CompactLargeObjectsNextTime()
+        {
+            System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        }
+
         // Hands back to Windows the memory that isn't being used right now (start-up code,
         // closed windows, loaded history).
         public static void Trim()
         {
             try
             {
+                // Big buffers (a log read in one go, a chart's data) live in the large-object
+                // heap, which isn't compacted by default; once compacted, its memory goes back.
+                try { CompactLargeObjectsNextTime(); }
+                catch { } // .NET 4.0 without 4.5.1: a plain collection
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();

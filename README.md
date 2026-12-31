@@ -11,13 +11,13 @@
 
 <p align="center">
   <a href="https://github.com/pacificdion/battery-guard/releases/latest"><img src="https://img.shields.io/github/v/release/pacificdion/battery-guard?label=download&color=22c55e" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-all%20rights%20reserved-blue" alt="License: all rights reserved"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="GPL-3.0 license"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 and 11">
-  <img src="https://img.shields.io/badge/size-479%20KB-lightgrey" alt="Installer size">
+  <img src="https://img.shields.io/badge/size-550%20KB-lightgrey" alt="Installer size">
 </p>
 
 <p align="center">
-  <a href="https://github.com/pacificdion/battery-guard/releases/download/v2.1.3/BatteryGuard-Setup-2.1.3.exe"><b>&#11015; Download BatteryGuard-Setup-2.1.3.exe</b></a>
+  <a href="https://github.com/pacificdion/battery-guard/releases/download/v2.2/BatteryGuard-Setup-2.2.exe"><b>&#11015; Download BatteryGuard-Setup-2.2.exe</b></a>
   &nbsp;·&nbsp; <a href="#install">How to install</a>
   &nbsp;·&nbsp; <a href="#uninstall">Uninstall</a>
   &nbsp;·&nbsp; <a href="https://github.com/pacificdion/battery-guard/issues">Report a problem</a>
@@ -44,6 +44,7 @@
 - [Build it yourself](#build-it-yourself)
 - [Troubleshooting](#troubleshooting)
 - [Safety and privacy](#safety-and-privacy)
+- [Support Battery Guard](#support-battery-guard)
 - [License](#license)
 
 ## The problem it solves
@@ -94,7 +95,7 @@ Tested on a Dell Inspiron 5521 (Windows 10 22H2) with a 3-cell aftermarket batte
 
 ## Install
 
-1. **Download** [`BatteryGuard-Setup-2.1.3.exe`](https://github.com/pacificdion/battery-guard/releases/download/v2.1.3/BatteryGuard-Setup-2.1.3.exe) from the [latest release](https://github.com/pacificdion/battery-guard/releases/latest).
+1. **Download** [`BatteryGuard-Setup-2.2.exe`](https://github.com/pacificdion/battery-guard/releases/download/v2.2/BatteryGuard-Setup-2.2.exe) from the [latest release](https://github.com/pacificdion/battery-guard/releases/latest).
 2. **Run it.** The installer isn't code-signed, so Windows SmartScreen may say *"Windows protected your PC"*. Click **More info** → **Run anyway**.
 3. Click **Yes** on the administrator (UAC) prompt.
 4. Check the short summary (battery found, hibernation available) and click **Install**. It takes a few seconds.
@@ -104,7 +105,7 @@ Tested on a Dell Inspiron 5521 (Windows 10 22H2) with a 3-cell aftermarket batte
 **Optional: check the download.** In PowerShell, run:
 
 ```powershell
-Get-FileHash "$env:USERPROFILE\Downloads\BatteryGuard-Setup-2.1.3.exe" -Algorithm SHA256
+Get-FileHash "$env:USERPROFILE\Downloads\BatteryGuard-Setup-2.2.exe" -Algorithm SHA256
 ```
 
 The hash should match the SHA-256 listed in the [release notes](https://github.com/pacificdion/battery-guard/releases/latest).
@@ -112,7 +113,7 @@ The hash should match the SHA-256 listed in the [release notes](https://github.c
 **Silent install** (for scripts or several PCs), from an administrator prompt:
 
 ```powershell
-.\BatteryGuard-Setup-2.1.3.exe /S
+.\BatteryGuard-Setup-2.2.exe /S
 ```
 
 **Updating:** run a newer setup file. Settings, history and everything it has learned are kept. After updating from 2.0, protection carries on as before; to learn the battery's real range, choose **Settings → Learn my battery**.
@@ -133,9 +134,14 @@ You can also open the dashboard from **Start menu → Battery Guard**.
 
 ## Learning your battery
 
-A faulty gauge says nothing useful about where a battery really ends. So Battery Guard measures it, **on its own**, on every PC it's installed on (and again if you choose **Settings → Learn my battery**):
+A faulty gauge says nothing useful about where a battery really ends. So Battery Guard measures it, **on its own**, on every PC it's installed on (and again if you choose **Settings → Learn my battery**). Learning is two steps, and then it's over:
 
-- **Until the battery has run all the way down once, Battery Guard doesn't hibernate.** When the battery gives out, the laptop **switches itself off**: usually a real power cut. On some laptops the firmware shuts Windows down or hibernates it at that point instead, and that counts too. **Save your work often** until then. A notice warns you when the end is near.
+1. **A full run-down.** Until the battery has run all the way down once, Battery Guard doesn't hibernate; the laptop switches itself off when the battery gives out.
+2. **A full charge.** Protection is back at once with the newly learned limit; learning ends by itself the first time it charges to full.
+
+Once a battery has been learned, it's never learned again unless you ask (even if a power cut damages the saved curve: the learned limit is kept, and the curve is restored from its backup copy).
+
+- **During step 1, Battery Guard doesn't hibernate.** When the battery gives out, the laptop **switches itself off**: usually a real power cut. On some laptops the firmware shuts Windows down or hibernates it at that point instead, and that counts too. **Save your work often** until then. A notice warns you when the end is near.
 - Nothing to follow: use and charge the laptop as usual. Every run on battery is recorded a minute at a time, so the power cut loses nothing (and if that record is lost, the run is rebuilt from the battery log). Plugging in just pauses the run; sleeping, restarts and updates don't spoil it.
 - At the next start-up it reads where the battery gave out: the lowest voltage logged at the end of the run. That is its **minimum voltage**, and it learns how long the battery lasted with your typical use.
 - The **maximum voltage** is taken the first time it's unplugged after the charger has finished, at whatever level the charger stops (with a faulty gauge, often short of 100%). The real **capacity** is measured at the next charge.
@@ -157,8 +163,10 @@ Open the dashboard and click **Settings**. These apply to every user on the PC, 
 | Allow one "+2 min" | On | One postpone during the countdown. |
 | Hide Windows' warnings | On | Windows' low-battery pop-ups are wrong for these batteries. |
 | Show the tray icon | On | Per user. Protection stays on either way. |
+| Stop charging at | 80% | Charging a lithium battery only to about 80% makes it last more years. Windows can't stop a charger by itself, so at the limit Battery Guard tells you to unplug, once per charge. *Off* charges to full. Learning's full charge is never interrupted. |
+| Let the laptop stop charging there | Off | Shown only on laptops whose firmware offers a charge limit (Dell's BIOS setting, ASUS's battery-health limit). Battery Guard then sets the firmware's own limit, so it stops charging there by itself. **Experimental**; turning it off or uninstalling puts the firmware back as it was. |
 | Speak when charging stops early | Off | Per user. A natural female voice says *"Charging stopped early."* (A short clip built into the app, made with the open-source [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voice, Apache-2.0. It works offline.) |
-| Learn my battery | – | Learns the battery again ([how](#learning-your-battery)) from the **next** run on battery, never an earlier one. Pressed while plugged in, the next unplug starts it. Pressed on battery, that run stays protected, and the run after the next charge is the one learned. During that run it doesn't hibernate. During learning this button says **Stop learning**. |
+| Learn my battery | – | Learns the battery again ([how](#learning-your-battery)): a full run-down from the **next** run on battery (never an earlier one), then a full charge. Pressed while plugged in, the next unplug starts it. Pressed on battery, that run stays protected, and the run after the next charge is the one learned. During the run-down it doesn't hibernate. During learning this button says **Stop learning**. |
 
 If the battery ever cuts out before the safety limit, Battery Guard notices at the next start-up and raises the limit by itself.
 
@@ -202,7 +210,7 @@ Silent uninstall, from an administrator prompt (add `--remove-data` to delete th
 
 ## Build it yourself
 
-The source is here so you can see exactly what Battery Guard does. You may build it unchanged for your own use; sharing builds or modified versions isn't allowed (see [License](#license)). You don't need Visual Studio: it builds with the C# compiler that comes with Windows.
+You don't need Visual Studio: it builds with the C# compiler that comes with Windows.
 
 ```powershell
 git clone https://github.com/pacificdion/battery-guard.git
@@ -210,7 +218,7 @@ cd battery-guard
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-The result is `dist\BatteryGuard-Setup-2.1.3.exe`. The build draws the icon, compiles the service, the tray app and the installer, embeds both programs in the installer, and checks that no build paths end up in the files.
+The result is `dist\BatteryGuard-Setup-2.2.exe`. The build draws the icon, compiles the service, the tray app and the installer, embeds both programs in the installer, and checks that no build paths end up in the files.
 
 | File | What it is |
 |---|---|
@@ -222,14 +230,19 @@ The result is `dist\BatteryGuard-Setup-2.1.3.exe`. The build draws the icon, com
 | [`UI.cs`](UI.cs) | Shared look: colours (light/dark), fonts, buttons, logo |
 | [`Common.cs`](Common.cs) | Shared by all: paths, settings, status, logs, inbox |
 | [`Setup.cs`](Setup.cs) | The installer and uninstaller |
+| [`SetupSystem.cs`](SetupSystem.cs) | The installer's service registration and data-folder permissions (Windows APIs) |
+| [`ChargeControl.cs`](ChargeControl.cs) | The firmware charge limit on laptops that offer one (experimental) |
+| [`LogExport.cs`](LogExport.cs) | "Send logs to the developer": the encrypted logs file |
 | [`AssemblyInfo.cs`](AssemblyInfo.cs) | Version and author |
 | [`tools/MakeIcon.cs`](tools/MakeIcon.cs) | Draws the icon at every size |
+| [`tools/LogTool.cs`](tools/LogTool.cs) | The developer's tool for the logs key and for opening logs files |
+| [`.github/workflows`](.github/workflows) | Builds and tests on GitHub; releases built there with provenance attestation; CodeQL |
 | [`build.ps1`](build.ps1) | The build |
 | [`tests/Scenarios.cs`](tests/Scenarios.cs) | Scenario tests: the real service code against a simulated battery and charger |
 
 **Testing without touching your PC:** run the service in a test folder with `BatteryGuardCore.exe --data C:\Temp\bgtest`. Put `DryRun=1` in that folder's `settings.ini` so it never changes power settings or hibernates. Then run `BatteryGuard.exe --data C:\Temp\bgtest --show` to see it.
 
-**Scenario tests:** `powershell -ExecutionPolicy Bypass -File .\tests\run-tests.ps1` runs the real service code against a simulated laptop battery, charger and clock, fast-forwarded. It covers 30 situations: a new install, chargers that stop early, power cuts, the laptop switching or hibernating itself off, sleep, restarts, updates, upgrades from older versions, light and heavy use, learning the battery, and switching on while charging from empty. It checks what Battery Guard did in each (125 checks).
+**Scenario tests:** `powershell -ExecutionPolicy Bypass -File .\tests\run-tests.ps1` runs the real service code against a simulated laptop battery, charger and clock, fast-forwarded. It covers 32 situations: a new install, chargers that stop early, power cuts, the laptop switching or hibernating itself off, sleep, restarts, updates, upgrades from older versions, light and heavy use, learning the battery in its two steps, a saved file emptied by a power cut, the charge limit, requests a user mustn't be able to make, and switching on while charging from empty. They also run on GitHub for every change.
 
 ## Troubleshooting
 
@@ -242,20 +255,25 @@ The result is `dist\BatteryGuard-Setup-2.1.3.exe`. The build draws the icon, com
 | *"Hibernation is turned off"* in the log | Run `powercfg /hibernate on` as administrator ([powercfg docs](https://learn.microsoft.com/windows-hardware/design/device-experiences/powercfg-command-line-options)), or run the installer again. |
 | Percentage looks off after a heavy-use stretch | Voltage drops under heavy load. It settles within minutes, and the gauge gets more accurate with every run-down and full charge. |
 | The charger keeps stopping early | Follow the charging guide on the dashboard. History shows how long each charge waited before it started (green = long enough). |
-| Something else | [Open an issue](https://github.com/pacificdion/battery-guard/issues/new). Attach `C:\ProgramData\BatteryGuard\log.txt` and, if you can, `battery-log.csv`. |
+| Something else | Right-click the tray icon → **Send logs to the developer…**. It makes one encrypted file (only the developer can read it; user names are removed) that you attach to a [GitHub issue](https://github.com/pacificdion/battery-guard/issues/new?template=send-logs.yml). Entirely up to you: nothing is ever sent by itself. |
 
 ## Safety and privacy
 
-- Battery Guard **only reads** the battery. It never writes to the battery, the charger or the embedded controller, and it installs no drivers.
+- Battery Guard **only reads** the battery. It never writes to the battery, the charger or the embedded controller, and it installs no drivers. (The optional, experimental firmware charge limit uses the laptop maker's own documented settings.)
 - It changes only Windows' own power-plan settings (critical battery action and low-battery notifications), and the uninstaller restores them.
 - A lithium-ion battery that is **swollen, hot or damaged must be replaced**. No software makes it safe.
-- No network access, no telemetry, no accounts. Everything stays on your PC.
+- No network access, no telemetry, no accounts, no backdoors. Everything stays on your PC unless you choose to send logs.
+- **Check the download yourself:** every release is built on GitHub from this source, with a signed attestation: `gh attestation verify BatteryGuard-Setup-<version>.exe --repo pacificdion/battery-guard`. How it's kept safe, and how to report a problem privately: [SECURITY.md](SECURITY.md).
 - Provided **as is, without warranty**; see the license.
+
+## Support Battery Guard
+
+Battery Guard is free and open source, and it always will be. Star the repository, [report a problem](https://github.com/pacificdion/battery-guard/issues), or tell someone whose laptop battery dies at "0%".
 
 ## License
 
-Copyright © 2026 **Dion Fabian**. All rights reserved.
+Copyright © 2026 **Dion Fabian**.
 
-Battery Guard is free to download and use, at home or at work, on any computers you own or manage. It is **not** open source: you may not copy, share, sell, modify or reuse the program or its source code without written permission. To let someone else have it, share the link to this page. It comes **without any warranty**. The full terms are in the [license](LICENSE), which is also installed as `C:\Program Files\BatteryGuard\LICENSE.txt`.
+Battery Guard is free software: you can redistribute it and/or modify it under the terms of the [GNU General Public License v3.0](LICENSE). It is distributed in the hope that it will be useful, but **without any warranty**. This covers every version, including 2.1.3, which was first published with a different license. The license is also installed as `C:\Program Files\BatteryGuard\LICENSE.txt`.
 
-Versions up to 2.1.2 were published under the GNU GPL v3.0, and copies of those versions remain under it. From 2.1.3 on, the [license](LICENSE) applies. The voice clip was made with [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0).
+The voice clip was made with [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0).

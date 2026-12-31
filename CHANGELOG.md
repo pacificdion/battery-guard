@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.2 — 2026-12-31
+
+- **Free and open source again.** Battery Guard is back under the **GNU GPL v3.0**, and this covers 2.1.3 too. Everything, including the power flyout, stays free.
+- **Learning ends by itself.** It's two steps: a full run-down (no hibernation), then one full charge (with normal protection). Then it's over and says so.
+  - **Fixed: learning could start again on its own.** A power cut while the learned battery curve was being saved could leave the file empty, which looked like a brand-new PC. Learned data is now forced to disk with a backup copy, and a battery that has been learned is never learned again unless you ask.
+  - **Fixed:** stopping learning showed "Learning complete". It now says "Learning stopped".
+- **Charge limit (new).** Charging to about 80% helps a battery last longer. At the limit (80% unless you change it in Settings, or turn it off) Battery Guard tells you to unplug, once per charge. On laptops whose firmware offers a charge limit (Dell, ASUS), it can also set that, so the laptop stops charging there by itself (experimental, off unless you turn it on).
+- **Send logs to the developer (new, voluntary).** Right-click the tray icon to make one encrypted file that only the developer can read (user and PC names removed), and attach it to a GitHub issue. Nothing is ever sent by itself.
+- **Safer:**
+  - The installer no longer runs `sc.exe`, `taskkill`, `schtasks` or `icacls`; it uses Windows' own APIs. The programs inside it are stored under their own names, and the uninstaller no longer copies itself to a temporary folder. (These look like malware tricks to antivirus programs.)
+  - Fixed: a folder, or a link, someone created at `C:\ProgramData\BatteryGuard` before installation could be used by the installer. It's now moved aside, and links are never followed.
+  - Fixed: any program could hold the service's start-up lock and keep protection from starting. The service now waits at most 30 seconds.
+  - Requests from the tray apps are read without following links, only from ordinary single-name files, and can no longer switch on test mode or change the cell count.
+  - PCs that can't hibernate shut down through Windows' API instead of `shutdown.exe`.
+- **Lighter:** the battery history is read a line at a time, and unused memory is handed back fully (large buffers included).
+- **Builds on GitHub:** every change is built and tested there; each release is built from its source with a signed build-provenance attestation, and CodeQL scans the code. See [SECURITY.md](SECURITY.md).
+
 ## 2.1.3 — 2026-11-20
 
 The first stable release since 2.0. It brings battery learning (tested in the 2.1 alpha builds below) to everyone, plus the changes listed here.

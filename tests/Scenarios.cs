@@ -1,4 +1,4 @@
-// Battery Guard - Copyright (C) 2026 Dion Fabian. All rights reserved. See LICENSE.
+// Battery Guard - Copyright (C) 2026 Dion Fabian. Free software under the GNU General Public License v3.0; see LICENSE.
 // Scenario tests. They run the real service code (Core and FuelGauge) against a simulated laptop
 // battery and charger, with the clock fast-forwarded, through the situations a laptop goes
 // through: new installs, chargers that stop early, power cuts, sleep, restarts, upgrades.
@@ -272,7 +272,9 @@ namespace BatteryGuard.Tests
         public string Val(string file, string key) { string v; return Ini(file).TryGetValue(key, out v) ? v : ""; }
         public string LogText { get { string p = Path.Combine(Dir, "log.txt"); return File.Exists(p) ? File.ReadAllText(p) : ""; } }
         public int FloorMv { get { return int.Parse(Val("settings.ini", "FloorPerCellMv"), CultureInfo.InvariantCulture); } }
-        public bool Learning { get { return Val("state.ini", "Learn") != ""; } }
+        // Step 1 of learning: the run-down, with no hibernation. Step 2 ("recharge") waits for a full charge.
+        public bool Learning { get { return Val("state.ini", "Learn") == "learning"; } }
+        public string LearnStep { get { return Val("state.ini", "Learn"); } }
     }
 
     static class Program
@@ -327,7 +329,8 @@ namespace BatteryGuard.Tests
                 Check(!pc.LogText.Contains("Countdown"), "no countdown while learning");
                 Check(pc.LogText.Contains("close to empty"), "warned near the end");
                 pc.PowerCutThenBoot(30, true);
-                Check(!pc.Learning, "learning complete after the power cut");
+                Check(!pc.Learning, "the run-down is over after the power cut");
+                Check(pc.LearnStep == "recharge", "learning waits for one full charge (step 2 of 2)");
                 Check(pc.Val("settings.ini", "FloorLearned") == "1", "hibernate point set from the learned limit");
                 int floor = pc.FloorMv, cut = int.Parse(pc.Val("state.ini", "CutoffMv"));
                 Check(Math.Abs(cut - pc.Battery.CutoffCellMv) < 60, "true limit learned: " + Mv(cut) + " (pack cuts at " + Mv(pc.Battery.CutoffCellMv) + ")");
@@ -340,7 +343,10 @@ namespace BatteryGuard.Tests
                 // On the charger from empty: nothing may hibernate it.
                 pc.Use(30);
                 Check(pc.Hibernations == 0, "no hibernation while charging from empty");
+                Check(pc.LearnStep == "recharge", "still learning while it charges");
                 pc.Use(120);
+                Check(pc.LearnStep == "" && pc.LogText.Contains("Learning complete: the battery ran all the way down and then charged to full"),
+                    "learning ends by itself at the first full charge");
                 // Normal protection now: it hibernates before the battery gives out.
                 pc.Unplug();
                 pc.Use(400);
@@ -851,6 +857,55 @@ namespace BatteryGuard.Tests
                 pc.PlugIn();
                 pc.Use(5);
                 Check(!pc.Learning, "plugging in doesn't start it any more");
+            });
+
+            Scenario("31. A power cut that empties the saved battery curve doesn't restart learning", delegate
+            {
+                var pc = new Laptop("s31");
+                pc.Battery.EnergyWh = 17;
+                pc.Battery.PlugIn();
+                pc.Boot(false);
+                pc.Use(120);
+                pc.Unplug();
+                pc.Use(400);
+                pc.PowerCutThenBoot(30, true);
+                pc.Use(150);
+                Check(pc.LearnStep == "", "learned: run-down, then a full charge");
+                string gauge = Path.Combine(pc.Dir, "gauge.ini");
+                File.WriteAllBytes(gauge, new byte[700]); // what a power cut in mid-write can leave
+                pc.RestartService();
+                Check(!pc.Learning && pc.LearnStep == "", "an emptied gauge file doesn't start learning again");
+                Check(pc.Val("gauge.ini", "Calibrated") == "1", "the curve comes back from the copy kept at the last save");
+                File.WriteAllBytes(gauge, new byte[700]);
+                File.Delete(gauge + ".bak");
+                pc.RestartService();
+                Check(!pc.Learning && pc.LearnStep == "", "even with no copy left, a learned battery isn't learned again");
+                Check(pc.LogText.Contains("curve file was empty or missing"), "...and the log says why the curve starts from an estimate");
+                Check(pc.Val("settings.ini", "FloorLearned") == "1", "the learned limit is kept");
+            });
+
+            Scenario("32. Charge limit at 80%: says when to unplug, once per charge; settings from a user can't switch on test mode", delegate
+            {
+                var pc = new Laptop("s32");
+                pc.Battery.EnergyWh = 8;
+                pc.Battery.PlugIn();
+                pc.Boot(false);
+                pc.Use(150);
+                Check(pc.Val("status.ini", "ChargeLimitSeq") == "1", "said once that it reached 80% (count " + pc.Val("status.ini", "ChargeLimitSeq") + ")");
+                Check(pc.LogText.Contains("the charge limit (80%)"), "logged when it got there");
+                pc.Unplug();
+                pc.Use(60);
+                pc.PlugIn();
+                pc.Use(150);
+                Check(pc.Val("status.ini", "ChargeLimitSeq") == "2", "...and once more on the next charge");
+                pc.Command("settings\nEnabled=1\nFloorPerCellMv=3500\nChargeLimitPct=0\nDryRun=0\nCells=6\n");
+                Check(pc.Val("settings.ini", "ChargeLimitPct") == "0", "the limit can be turned off");
+                Check(pc.Val("settings.ini", "DryRun") == "1" && pc.Val("settings.ini", "Cells") == "3", "a request can't change test mode or the cell count");
+                pc.Unplug();
+                pc.Use(60);
+                pc.PlugIn();
+                pc.Use(150);
+                Check(pc.Val("status.ini", "ChargeLimitSeq") == "2", "with the limit off, nothing more is said");
             });
 
             Console.WriteLine(report.ToString());

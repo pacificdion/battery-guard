@@ -1,4 +1,4 @@
-// Battery Guard - Copyright (C) 2026 Dion Fabian. All rights reserved. See LICENSE.
+// Battery Guard - Copyright (C) 2026 Dion Fabian. Free software under the GNU General Public License v3.0; see LICENSE.
 // BatteryGuard.exe - the tray app. One runs in each user's session (the core service starts
 // it). It shows the real battery level, the warnings and the countdown, and a small dashboard
 // with the details and settings. All decisions are made by BatteryGuardCore.exe.
@@ -151,7 +151,8 @@ namespace BatteryGuard
         Status status;
         DateTime statusStamp;
         bool stale = true;
-        int shownWarningSeq = -1, shownCountdownSeq = -1, shownCycleSeq = -1, shownLearnSeq = -1, polls;
+        int shownWarningSeq = -1, shownCountdownSeq = -1, shownCycleSeq = -1, shownLearnSeq = -1, shownChargeLimitSeq = -1, polls;
+        LogExportForm logExport;
         bool lightTaskbar;
         string seenChargeState;
         string shownTip;
@@ -170,6 +171,16 @@ namespace BatteryGuard
 
             var menu = new ContextMenuStrip();
             menu.Items.Add("Open Battery Guard", null, delegate { ShowMain(); });
+            menu.Items.Add("Send logs to the developer…", null, delegate
+            {
+                if (logExport == null || logExport.IsDisposed)
+                {
+                    logExport = new LogExportForm();
+                    logExport.FormClosed += delegate { logExport = null; Memory.Trim(); };
+                }
+                logExport.Show();
+                logExport.Activate();
+            });
             menu.Items.Add("Hide this icon", null, delegate { SetTrayVisible(false); });
             tray = new NotifyIcon { ContextMenuStrip = menu, Text = "Battery Guard", Visible = UserPrefs.ShowTray };
             tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ToggleFlyout(); };
@@ -198,7 +209,7 @@ namespace BatteryGuard
             catch { watcher = null; }
 
             timer = new System.Windows.Forms.Timer { Interval = 30000 };
-            timer.Tick += delegate { Refresh(); };
+            timer.Tick += delegate { if (!Replaced()) Refresh(); };
             timer.Start();
             Refresh();
             if (showNow) ShowMain();
@@ -210,6 +221,25 @@ namespace BatteryGuard
                 if (main == null && history == null) Memory.Trim();
             };
             settle.Start();
+        }
+
+        // Updated or uninstalled: the program file was replaced or removed. Close, so the installer
+        // never has to end this app by force; the service starts the new version within a minute.
+        static readonly string exePath = Application.ExecutablePath;
+        static readonly DateTime exeStamp = StampOf(exePath);
+
+        static DateTime StampOf(string path)
+        {
+            try { return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.MinValue; }
+            catch { return DateTime.MinValue; }
+        }
+
+        bool Replaced()
+        {
+            if (exeStamp == DateTime.MinValue || StampOf(exePath) == exeStamp) return false;
+            tray.Visible = false;
+            Application.Exit();
+            return true;
         }
 
         public void SetTrayVisible(bool visible)
@@ -263,6 +293,16 @@ namespace BatteryGuard
             if (stale || status.Phase != "Countdown") CloseCountdown();
             if (stale) return;
 
+            if (status.ChargeLimitSeq != shownChargeLimitSeq)
+            {
+                bool old = shownChargeLimitSeq < 0; // from before this app started: not news
+                shownChargeLimitSeq = status.ChargeLimitSeq;
+                if (!old && status.OnAC && status.ChargeLimitPct > 0)
+                    ShowNotice("Charged to " + status.ChargeLimitPct + "% - unplug now",
+                        "Stopping at " + status.ChargeLimitPct + "% instead of 100% helps the battery last longer. You can change the limit, or turn it off, in Settings.",
+                        Theme.Green, 900);
+            }
+
             if (status.CycleSeq != shownCycleSeq)
             {
                 shownCycleSeq = status.CycleSeq;
@@ -291,7 +331,7 @@ namespace BatteryGuard
                 string[] note = LearnNotice(status, unseen);
                 if (note != null) ShowNotice(note[0], note[1], Theme.Blue, 1800);
             }
-            if (status.Phase == "Warning" && status.WarningSeq != shownWarningSeq && status.Learn.Length > 0)
+            if (status.Phase == "Warning" && status.WarningSeq != shownWarningSeq && status.Learn == "learning")
             {
                 shownWarningSeq = status.WarningSeq;
                 ShowNotice("Save your work now", status.Message + " Plug in if you want to stop learning.", Theme.Orange, 300);
@@ -326,12 +366,18 @@ namespace BatteryGuard
         // while the tray app wasn't running (so learning never ends without a word).
         static string[] LearnNotice(Status s, bool unseen)
         {
-            if (s.Learn.Length > 0)
-                return new[] { "Battery Guard is learning this battery",
-                    "Until this battery has run all the way down once, Battery Guard won't hibernate: when the battery gives out, the laptop will switch itself off. That's how it learns how low this battery can really go. Save your work often until then. Nothing else to do - use and charge it as usual." };
+            if (s.Learn == "learning")
+                return new[] { "Battery Guard is learning this battery (step 1 of 2)",
+                    "Until this battery has run all the way down once, Battery Guard won't hibernate: when the battery gives out, the laptop will switch itself off. That's how it learns how low this battery can really go. Save your work often until then. After that, one full charge finishes learning." };
+            if (s.Learn == "recharge")
+                return unseen ? new[] { "Step 1 of 2 done - now charge it to full",
+                    s.LearnSummary + " Protection is back with the new limit. Charge it to full once and learning is complete." } : null;
             if (s.LearnNext)
                 return unseen ? new[] { "Learning starts with the next run",
                     "This run on battery is protected as usual. Learning starts when you plug in: from the next time you unplug, Battery Guard won't hibernate until the battery gives out, so it learns exactly where that is. Save your work often during that run." } : null;
+            if (unseen && s.LearnOutcome == "stopped")
+                return new[] { "Learning stopped - normal protection is back",
+                    "Battery Guard hibernates at " + Fmt.Volts(s.FloorPerCellMv) + " per cell, as before. To learn this battery later, open Settings and choose Learn my battery." };
             if (unseen && s.LearnSummary.Length > 0)
                 return new[] { "Learning complete - normal protection is back",
                     s.LearnSummary + " From now on it hibernates there instead of letting the battery run out. To learn it again (best from a full charge), open Settings and choose Learn my battery." };
@@ -1856,7 +1902,7 @@ namespace BatteryGuard
             string pill;
             Color pillColor;
             if (stale || status == null) { pill = "Service stopped"; pillColor = Theme.Red; }
-            else if (status.Protection == "Active" && status.Learn.Length > 0) { pill = "Learning \u00b7 no hibernation"; pillColor = Theme.Orange; }
+            else if (status.Protection == "Active" && status.Learn == "learning") { pill = "Learning \u00b7 no hibernation"; pillColor = Theme.Orange; }
             else if (status.Protection == "Active") { pill = status.Learn.Length > 0 ? "Protected \u00b7 learning" : "Protected"; pillColor = Theme.Green; }
             else if (status.Protection == "Off") { pill = "Protection off"; pillColor = Theme.Gray; }
             else { pill = "No voltage reading"; pillColor = Theme.Orange; }
@@ -1914,13 +1960,16 @@ namespace BatteryGuard
             Color color;
             string wait = "a full charge is possible after " + Fmt.When(s.ReadyAtUtc);
             if (s.Phase == "Countdown" || s.Phase == "Hibernating") { advice = "Plug in now to stop it hibernating."; color = Theme.Red; }
-            else if (s.Learn.Length > 0 && !s.OnAC)
+            else if (s.Learn == "learning" && !s.OnAC)
             {
                 advice = s.Phase == "Warning" ? "Learning: the battery is nearly empty and the laptop will switch itself off soon. Save your work now."
-                    : "Learning: it won't hibernate until this battery has run all the way down once. Save your work often.";
+                    : "Learning (step 1 of 2): it won't hibernate until this battery has run all the way down once. Save your work often.";
                 color = s.Phase == "Warning" ? Theme.Red : Theme.Orange;
             }
-            else if (s.Learn.Length > 0) { advice = "Learning: use and charge it as usual. The first time the battery runs all the way down, the laptop will switch itself off."; color = Theme.Blue; }
+            else if (s.Learn == "learning") { advice = "Learning (step 1 of 2): unplug and use it until the battery runs all the way down; the laptop will switch itself off."; color = Theme.Blue; }
+            else if (s.Learn == "recharge") { advice = "Learning (step 2 of 2): charge it to full, and learning is complete."; color = Theme.Blue; }
+            else if (s.OnAC && s.ChargeLimitPct > 0 && s.Percent >= s.ChargeLimitPct && s.ChargeState == "Charging" && !s.ChargeLimitByFirmware)
+            { advice = "Charged to your limit (" + s.ChargeLimitPct + "%): unplug now to spare the battery."; color = Theme.Green; }
             else if (!s.OnAC)
             {
                 if (s.Phase == "Warning") { advice = !s.StopsEarly || s.ReadyForFull ? "Battery low - plug in now." : "Plug in now. This charge will only add about 20% (" + wait + ")."; color = Theme.Orange; }
@@ -1947,11 +1996,13 @@ namespace BatteryGuard
 
             // Times and the last charge.
             var rows = new List<string[]>();
-            if (s.Learn.Length > 0)
+            if (s.Learn == "learning")
             {
                 string so = s.LearnRunMin >= 0 && !s.OnAC ? " (this run: " + Fmt.Minutes(s.LearnRunMin) + " so far)" : "";
-                rows.Add(new[] { "Learning", "Waiting for the battery to run all the way down once" + so });
+                rows.Add(new[] { "Learning", "Step 1 of 2: waiting for the battery to run all the way down" + so });
             }
+            else if (s.Learn == "recharge")
+                rows.Add(new[] { "Learning", "Step 2 of 2: charge to full to finish. Gives out at " + Fmt.Volts(s.CutoffMv) + " per cell · hibernates at " + Fmt.Volts(s.FloorPerCellMv) });
             else if (s.LearnNext)
                 rows.Add(new[] { "Learning", "Starts with the next run: plug in, then unplug" });
             else if (s.CutoffMv > 0)
@@ -2063,7 +2114,12 @@ namespace BatteryGuard
         int floorLearned;
         static readonly string[] FloorNames = { "Extra safe \u00b7 3.55 V", "Balanced \u00b7 3.50 V", "Longest runtime \u00b7 3.42 V" };
 
+        static readonly int[] LimitChoices = { 0, 60, 70, 75, 80, 85, 90, 95 };
+        static readonly string[] LimitNames = { "Off · to full", "60%", "70%", "75%", "80%", "85%", "90%", "95%" };
+
         readonly Agent agent;
+        readonly ComboBox limitBox;
+        readonly ToggleSwitch firmwareLimit; // only on laptops whose firmware offers a charge limit
         readonly ToggleSwitch enabled, postpone, hideWindows, showTray, voice;
         readonly ComboBox floorBox;
         readonly NumericUpDown warnBox, countdownBox;
@@ -2090,7 +2146,7 @@ namespace BatteryGuard
             Controls.Add(new Label { Text = "These apply to every user on this PC.", ForeColor = Theme.Sub, Location = new Point(24, 52), AutoSize = true });
             Controls.Add(new Label
             {
-                Text = Product.Name + " " + Product.Version + "\n\u00a9 2026 " + Product.Author, ForeColor = Theme.Sub, Font = Theme.Pt(8.5f, false),
+                Text = Product.Name + " " + Product.Version + "\n\u00a9 2026 " + Product.Author + " · GPL v3", ForeColor = Theme.Sub, Font = Theme.Pt(8.5f, false),
                 TextAlign = ContentAlignment.TopRight, Location = new Point(240, 24), Size = new Size(178, 34),
             });
 
@@ -2110,12 +2166,23 @@ namespace BatteryGuard
             voice = Row("Speak when charging stops early", "A voice says \"Charging stopped early\"", new ToggleSwitch());
 
             Status current = Status.Load();
+            limitBox = Row("Stop charging at", "Says when to unplug; spares the battery", new ComboBox
+            {
+                DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat, DrawMode = DrawMode.OwnerDrawFixed,
+                BackColor = Theme.Card, ForeColor = Theme.Text, Width = 132, ItemHeight = 22,
+            });
+            limitBox.Items.AddRange(LimitNames);
+            limitBox.DrawItem += DrawFloorItem;
+            if (current != null && current.ChargeControl.Length > 0)
+                firmwareLimit = Row("Let the laptop stop charging there", current.ChargeControl + " firmware setting · experimental", new ToggleSwitch());
+
             bool learning = current != null && (current.Learn.Length > 0 || current.LearnNext);
-            var reset = new FlatButton(learning ? "Stop learning" : "Learn my battery", false) { Location = new Point(22, 520), Size = new Size(156, 36) };
+            var reset = new FlatButton(learning ? "Stop learning" : "Learn my battery", false) { Location = new Point(22, y + 4), Size = new Size(156, 36) };
             reset.Click += delegate { if (learning) StopLearning(); else LearnBattery(); };
-            var cancel = new FlatButton("Cancel", false) { Location = new Point(206, 520), Size = new Size(100, 36) };
+            var cancel = new FlatButton("Cancel", false) { Location = new Point(206, y + 4), Size = new Size(100, 36) };
             cancel.Click += delegate { Close(); };
-            var save = new FlatButton("Save", true) { Location = new Point(316, 520), Size = new Size(100, 36) };
+            var save = new FlatButton("Save", true) { Location = new Point(316, y + 4), Size = new Size(100, 36) };
+            ClientSize = new Size(440, y + 58);
             save.Click += delegate { Save(); };
             Controls.Add(reset);
             Controls.Add(cancel);
@@ -2154,8 +2221,9 @@ namespace BatteryGuard
         {
             if (e.Index < 0) return;
             bool selected = (e.State & DrawItemState.Selected) != 0 && (e.State & DrawItemState.ComboBoxEdit) == 0;
+            var box = (ComboBox)sender; // both drop-downs share this look
             using (var b = new SolidBrush(selected ? Theme.Blue : Theme.Card)) e.Graphics.FillRectangle(b, e.Bounds);
-            TextRenderer.DrawText(e.Graphics, floorBox.Items[e.Index].ToString(), floorBox.Font, e.Bounds, selected ? Color.White : Theme.Text,
+            TextRenderer.DrawText(e.Graphics, box.Items[e.Index].ToString(), box.Font, e.Bounds, selected ? Color.White : Theme.Text,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
         }
 
@@ -2178,6 +2246,14 @@ namespace BatteryGuard
             hideWindows.Checked = s.HideWindowsWarnings == 1;
             showTray.Checked = UserPrefs.ShowTray;
             voice.Checked = UserPrefs.VoiceChargeStop;
+            int limit = Array.IndexOf(LimitChoices, s.ChargeLimitPct);
+            if (limit < 0)
+            {
+                limitBox.Items.Add(s.ChargeLimitPct + "%");
+                limit = limitBox.Items.Count - 1;
+            }
+            limitBox.SelectedIndex = limit;
+            if (firmwareLimit != null) firmwareLimit.Checked = s.ChargeLimitFirmware == 1;
         }
 
         void Save()
@@ -2191,6 +2267,8 @@ namespace BatteryGuard
             s.CountdownSeconds = (int)countdownBox.Value;
             s.AllowPostpone = postpone.Checked ? 1 : 0;
             s.HideWindowsWarnings = hideWindows.Checked ? 1 : 0;
+            if (limitBox.SelectedIndex >= 0 && limitBox.SelectedIndex < LimitChoices.Length) s.ChargeLimitPct = LimitChoices[limitBox.SelectedIndex];
+            s.ChargeLimitFirmware = firmwareLimit != null && firmwareLimit.Checked ? 1 : 0;
             try
             {
                 // The service checks the values and saves them (only it can write settings.ini).

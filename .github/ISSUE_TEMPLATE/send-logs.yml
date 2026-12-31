@@ -1,0 +1,24 @@
+name: Send logs
+description: Attach the encrypted logs file that Battery Guard makes (tray icon > right-click > Send logs to the developer).
+title: "Logs: "
+labels: ["logs"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! The **BatteryGuard-logs-….txt** file is encrypted: only the developer can open it, even though this issue is public.
+        It never contains your files or passwords, and Windows user names are replaced with "user 1", "user 2".
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what did Battery Guard do instead? Roughly when?
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: The logs file
+      description: Drag the BatteryGuard-logs file from your Desktop into this box.
+    validations:
+      required: true

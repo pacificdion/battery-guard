@@ -1,0 +1,7 @@
+# Keeps the pinned GitHub Actions up to date (each is pinned to an exact commit).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

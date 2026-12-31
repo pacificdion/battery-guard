@@ -1,0 +1,54 @@
+# For every published release: GitHub builds the installer from the release's own source, attaches
+# it, signs a build-provenance attestation (anyone can check the file came from this source:
+# "gh attestation verify <file> --repo pacificdion/battery-guard"), and has VirusTotal scan it,
+# adding the scan link to the release notes.
+#
+# The VirusTotal scan needs a free VirusTotal API key saved as the repository secret VT_API_KEY
+# (Settings > Secrets and variables > Actions). Without it, the scan step is skipped.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write      # attach the installer to the release
+      id-token: write      # sign the build provenance
+      attestations: write
+    env:
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the installer
+        shell: powershell
+        run: .\build.ps1
+      - name: Attach it to the release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem dist\*.exe).FullName
+          gh release upload $env:TAG $files --clobber --repo $env:GITHUB_REPOSITORY
+          Get-FileHash $files -Algorithm SHA256 | Format-Table -AutoSize | Out-String | Write-Host
+      - name: Build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.exe
+      - name: VirusTotal scan
+        if: env.VT_API_KEY != ''
+        uses: crazy-max/ghaction-virustotal@936d8c5c00afe97d3d9a1af26d017cfdf26800a2 # v5.0.0
+        with:
+          vt_api_key: ${{ env.VT_API_KEY }}
+          files: |
+            dist/*.exe
+          update_release_body: true
+          request_rate: 4

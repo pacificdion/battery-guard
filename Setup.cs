@@ -1,4 +1,4 @@
-// Battery Guard - Copyright (C) 2026 Dion Fabian. All rights reserved. See LICENSE.
+// Battery Guard - Copyright (C) 2026 Dion Fabian. Free software under the GNU General Public License v3.0; see LICENSE.
 // Battery Guard Setup: installs, updates or removes Battery Guard for every user on this PC.
 // A single file with both programs inside; asks for administrator rights once (UAC).
 //
@@ -11,8 +11,12 @@
 //   C:\ProgramData\BatteryGuard          settings, status, logs and history; only the service
 //                                        writes there, users can read it
 //   C:\ProgramData\BatteryGuard\inbox    where the tray apps leave requests for the service
-//   Task "BatteryGuard Core"             runs the service as SYSTEM at start-up, re-checked every 5 min
+//   Service "Battery Guard"              the protection, as SYSTEM from start-up (restarts on failure)
 //   Start menu "Battery Guard", and an entry in Apps & features
+//
+// It uses Windows' own APIs for the service, permissions and processes rather than running
+// command-line tools; the only tools it runs are ngen (compiles the programs for this PC) and
+// powercfg (turns hibernation on if it's off).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -46,22 +50,8 @@ namespace BatteryGuard
             bool uninstall = Has(args, "--uninstall", "/uninstall", "/u");
             bool removeData = Has(args, "--remove-data");
 
-            // The uninstaller can't delete itself while it runs: carry on from a temporary copy.
-            string self = Assembly.GetExecutingAssembly().Location;
-            if (uninstall && !Has(args, "--from-temp") &&
-                string.Equals(Path.GetDirectoryName(self), Installer.Bin, StringComparison.OrdinalIgnoreCase))
-            {
-                try
-                {
-                    string temp = Path.Combine(Path.GetTempPath(), "BatteryGuard-uninstall-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".exe");
-                    File.Copy(self, temp);
-                    Installer.DeleteAtRestart(temp);
-                    Process.Start(temp, string.Join(" ", args) + " --from-temp");
-                    return 0;
-                }
-                catch { } // fall through: run from here and leave uninstall.exe for the restart
-            }
-
+            // The uninstaller can't delete itself while it runs: everything else goes at once, and
+            // uninstall.exe and its folder are removed at the next restart.
             if (quiet)
             {
                 string error = uninstall ? Installer.Uninstall(removeData, null) : Installer.Install(null);
@@ -94,7 +84,6 @@ namespace BatteryGuard
     static class Installer
     {
         public const string ServiceName = "BatteryGuard";
-        const string OldTask = "BatteryGuard Core"; // how versions before 2.0 ran
         const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\BatteryGuard";
         public static readonly string Bin = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BatteryGuard");
         public static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "BatteryGuard");
@@ -146,9 +135,9 @@ namespace BatteryGuard
 
                 at(20, "Copying the programs");
                 Directory.CreateDirectory(Bin);
-                PutFile(Path.Combine(Bin, "BatteryGuardCore.exe"), Payload("payload.core"));
-                PutFile(Path.Combine(Bin, "BatteryGuard.exe"), Payload("payload.agent"));
-                PutFile(Path.Combine(Bin, "LICENSE.txt"), Payload("license.txt"));
+                PutFile(Path.Combine(Bin, "BatteryGuardCore.exe"), Embedded("BatteryGuardCore.exe"));
+                PutFile(Path.Combine(Bin, "BatteryGuard.exe"), Embedded("BatteryGuard.exe"));
+                PutFile(Path.Combine(Bin, "LICENSE.txt"), Embedded("license.txt"));
                 PutFile(Path.Combine(Bin, "BatteryGuardCore.exe.config"), Encoding.UTF8.GetBytes(GcConfig));
                 PutFile(Path.Combine(Bin, "BatteryGuard.exe.config"), Encoding.UTF8.GetBytes(GcConfig));
                 string self = Assembly.GetExecutingAssembly().Location, uninstaller = Path.Combine(Bin, "uninstall.exe");
@@ -202,13 +191,13 @@ namespace BatteryGuard
                 StopRunning();
                 if (ServiceExists())
                 {
-                    string output;
-                    if (Run("sc.exe", "delete " + ServiceName, 30000, out output) != 0 && ServiceExists())
-                        throw new Exception("Couldn't remove the background service: " + output.Trim());
+                    string problem = ServiceSetup.Delete(ServiceName);
+                    if (problem != null && ServiceExists()) throw new Exception("Couldn't remove the background service: " + problem);
                 }
 
                 at(35, "Giving Windows back its own low-battery rules");
                 RestorePowerSettings();
+                RestoreFirmwareChargeLimit();
 
                 at(55, "Removing the programs");
                 string ngen = Path.Combine(RuntimeEnvironment.GetRuntimeDirectory(), "ngen.exe");
@@ -238,6 +227,22 @@ namespace BatteryGuard
             }
         }
 
+        // If Battery Guard set the laptop's own charge limit (experimental, on request), the firmware
+        // goes back to charging as it did before.
+        static void RestoreFirmwareChargeLimit()
+        {
+            try
+            {
+                Dictionary<string, string> state = Ini.Read(Path.Combine(Data, "state.ini"));
+                if (state == null || Ini.I(state, "FirmwareLimit", 0) == 0) return;
+                string kind = Ini.S(state, "FirmwareKind", "");
+                if (kind.Length == 0) return;
+                string problem = ChargeControl.Restore(kind, Ini.S(state, "DellOriginalMode", ""));
+                Note(problem == null ? "The firmware charge limit was turned off (" + kind + ")." : "Couldn't turn off the firmware charge limit: " + problem);
+            }
+            catch { }
+        }
+
         // Ask the service to stop cleanly (it saves everything first), then end whatever's left.
         static void StopRunning()
         {
@@ -254,8 +259,6 @@ namespace BatteryGuard
             }
             catch { } // not installed (yet), or already stopped
 
-            // Versions before 2.0 ran from a scheduled task; it's replaced by the service.
-            Run("schtasks.exe", "/Change /TN \"" + OldTask + "\" /DISABLE", 30000);
             try
             {
                 using (EventWaitHandle stop = EventWaitHandle.OpenExisting("Global\\BatteryGuardCoreStop", EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize))
@@ -263,13 +266,23 @@ namespace BatteryGuard
                 WaitExit("BatteryGuardCore", 10000);
             }
             catch { }
-            Run("schtasks.exe", "/End /TN \"" + OldTask + "\"", 30000);
-            Run("schtasks.exe", "/Delete /TN \"" + OldTask + "\" /F", 30000);
-            Run("schtasks.exe", "/Delete /TN \"BatteryGuard\" /F", 30000); // a very early version
 
-            Run("taskkill.exe", "/F /IM BatteryGuardCore.exe /IM BatteryGuard.exe", 30000);
-            WaitExit("BatteryGuardCore", 5000);
-            WaitExit("BatteryGuard", 5000);
+            // Whatever is left, from this folder only. Tray apps from 2.2 on also close by
+            // themselves when their program file is replaced or removed; one that can't be ended
+            // here (another user's) has its file moved aside and goes at the next restart.
+            foreach (string name in new[] { "BatteryGuardCore", "BatteryGuard" })
+                foreach (Process p in Process.GetProcessesByName(name))
+                    using (p)
+                    {
+                        try
+                        {
+                            string path = p.MainModule.FileName;
+                            if (!string.Equals(Path.GetDirectoryName(path), Bin, StringComparison.OrdinalIgnoreCase)) continue;
+                            p.Kill();
+                            p.WaitForExit(5000);
+                        }
+                        catch { }
+                    }
         }
 
         static bool ServiceExists()
@@ -319,12 +332,25 @@ namespace BatteryGuard
         // requests in inbox\.
         static void SecureData()
         {
+            // Users may create folders in ProgramData. One that someone else made here before
+            // Battery Guard was installed - or a link pointing somewhere else - is moved aside,
+            // never trusted or followed: the service runs as SYSTEM, so it must only ever use a
+            // folder that administrators own.
+            if (Directory.Exists(Data) || File.Exists(Data))
+            {
+                bool link = (File.GetAttributes(Data) & FileAttributes.ReparsePoint) != 0;
+                if (link || File.Exists(Data) || !DataSecurity.OwnedByAdmins(Data))
+                {
+                    string aside = Data + ".untrusted-" + DateTime.Now.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+                    if (File.Exists(Data)) File.Move(Data, aside);
+                    else Directory.Move(Data, aside); // a link is moved, not what it points to
+                }
+            }
             Directory.CreateDirectory(Data);
             string inbox = Path.Combine(Data, "inbox");
+            if (Directory.Exists(inbox) && (File.GetAttributes(inbox) & FileAttributes.ReparsePoint) != 0) Directory.Delete(inbox);
             Directory.CreateDirectory(inbox);
-            Run("icacls.exe", "\"" + Data + "\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q", 60000);
-            Run("icacls.exe", "\"" + Path.Combine(Data, "*") + "\" /reset /T /C /Q", 120000);
-            Run("icacls.exe", "\"" + Data + "\" /setowner *S-1-5-32-544 /T /C /Q", 120000);
+            DataSecurity.Lock(Data, true);
             InboxAccess.Open(inbox);
             foreach (string f in Directory.GetFiles(Data, "cmd-*.txt")) TryDelete(f); // older versions' requests
         }
@@ -334,16 +360,10 @@ namespace BatteryGuard
         // back while Battery Saver is on.
         static void RegisterService()
         {
+            // The path is quoted, so Windows can't be tricked into running C:\Program.exe.
             string command = "\"" + Path.Combine(Bin, "BatteryGuardCore.exe") + "\" --service";
-            string output;
-            string config = (ServiceExists() ? "config " : "create ") + ServiceName +
-                " binPath= \"" + command.Replace("\"", "\\\"") + "\" start= auto DisplayName= \"" + Product.Name + "\" obj= LocalSystem";
-            if (Run("sc.exe", config, 30000, out output) != 0)
-                throw new Exception("Windows refused the background service: " + output.Trim());
-            Run("sc.exe", "description " + ServiceName + " \"" + Product.Name + " by " + Product.Author +
-                ": watches the battery voltage and hibernates safely before the battery runs out, for every user on this PC.\"", 30000);
-            Run("sc.exe", "failure " + ServiceName + " reset= 86400 actions= restart/2000/restart/5000/restart/10000", 30000);
-            Run("sc.exe", "failureflag " + ServiceName + " 1", 30000);
+            ServiceSetup.CreateOrUpdate(ServiceName, Product.Name, command,
+                Product.Name + " by " + Product.Author + ": watches the battery voltage and hibernates safely before the battery runs out, for every user on this PC.");
         }
 
         static void Register(string uninstaller)
@@ -420,7 +440,7 @@ namespace BatteryGuard
             }
         }
 
-        static byte[] Payload(string name)
+        static byte[] Embedded(string name)
         {
             using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
             {
@@ -841,7 +861,7 @@ namespace BatteryGuard
 
             Theme.DrawLogo(g, 32, 30, 56);
             Theme.Draw(g, Product.Name, Theme.Px(24, true), Theme.Text, 102, 30);
-            Theme.Draw(g, "Version " + Product.Version + "  \u00b7  \u00a9 2026 " + Product.Author + ". All rights reserved.", Theme.Px(12.5f, false), Theme.Sub, 104, 64);
+            Theme.Draw(g, "Version " + Product.Version + "  \u00b7  \u00a9 2026 " + Product.Author + "  ·  GPL-3.0", Theme.Px(12.5f, false), Theme.Sub, 104, 64);
 
             float y = 112;
             Theme.Draw(g, headline ?? "", Theme.Px(16, true), headlineColor, 32, y);
